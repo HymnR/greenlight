@@ -1,43 +1,93 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: Mazda2 platform preflight
+name: Mazda2 paired guest and platform
 on:
   push:
     branches: [validate/mazda2-linux]
 permissions:
   contents: read
 jobs:
-  platform:
+  paired:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: HymnR/mzd-kit
           ref: 3979b34b9af65a980daa3a55bc47e7a2642f048c523a77462eb42f8b81604fc9
+          path: mzd-kit
           persist-credentials: false
-      - name: Verify and apply the candidate patch
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: HymnR/greenlight
+          ref: a14331b6da21568b7c51dc811930fa50e78c3b0266e2902b551ea54fe328d815
+          path: greenlight
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: audit
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: HymnR/greenlight
+          ref: 0cccafeabd4c102b779f5dd8a5700d9cd8462e1842922c5ed7558fcf2c152af4
+          path: original
+          persist-credentials: false
+      - name: Verify the exact platform tree
+        working-directory: mzd-kit
         run: |
           patch=f3fb0f6a29a6e0648ebaeceea1893035a55805e7a298ef2921a8045bb79e4d91
           curl -fsSL "https://api.github.com/repos/HymnR/mzd-kit/git/blobs/$patch" | jq -er .content | base64 -d > "$RUNNER_TEMP/kit.patch"
           test "$(git hash-object "$RUNNER_TEMP/kit.patch")" = "$patch"
           git apply --index "$RUNNER_TEMP/kit.patch"
-          git diff --cached --check
-          git write-tree
+          test "$(git write-tree)" = "12c06b9a33e95c2d3c211677c3ab87b953739bd5e9cda1c1b5dfdfaf058076bc"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.100.1
-          components: rustfmt, clippy
           targets: armv7-unknown-linux-gnueabihf
-      - name: Install validation dependencies
+      - name: Build the actual fork's simulator and check the Thai FM channel table
+        working-directory: mzd-kit
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends busybox-static dbus shellcheck zstd gcc g++ gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf sway grim libwayland-client0 libxkbcommon0 fonts-dejavu-core fontconfig
-      - run: ./scripts/check-structure.sh
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: ./scripts/check-safety-invariants.sh --strict
-      - run: cargo clippy --locked --workspace --all-targets --target armv7-unknown-linux-gnueabihf -- -D warnings
+          cargo build --locked -p mzd-vm --no-default-features
+          mkdir -p sdk/crates/mzd-protocol/examples
+          cp ../audit/validation/fmprobe.rs sdk/crates/mzd-protocol/examples/
+          cargo run --locked -p mzd-protocol --example fmprobe
+      - name: Use the fork's protocol, with pinned receiver simulator
+        working-directory: greenlight
+        run: |
+          printf 'paths = ["%s/mzd-kit/sdk/crates/mzd-protocol"]\n' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/override.toml"
+          cargo tree --config "$RUNNER_TEMP/override.toml" --locked -p greenlight-daemon | grep -F "mzd-protocol v0.4.3 ($GITHUB_WORKSPACE/mzd-kit/sdk/crates/mzd-protocol)"
+          curl --fail -sSL -o "$RUNNER_TEMP/cprxd-sim" https://github.com/aeharding/cprxd/releases/download/v0.4.2/cprxd-sim-linux-x86_64
+          echo "9ee6726f413f0faaa78ef4b45a7a25e767abe86457e76a0e5a8d38e6731b6d07  $RUNNER_TEMP/cprxd-sim" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/cprxd-sim"
+      - name: Exercise guest and platform together
+        working-directory: greenlight
+        run: |
+          export MZD_REQUIRE_REAL_3PROC_TEST=1
+          export MZD_VM_BIN="$GITHUB_WORKSPACE/mzd-kit/target/debug/mzd-vm"
+          export CPRXD_SIM_BIN="$RUNNER_TEMP/cprxd-sim"
+          cargo test --config "$RUNNER_TEMP/override.toml" --locked -p greenlight-daemon --test hid_sock_boundary --test mzd_v1_loopback
+          cargo check --config "$RUNNER_TEMP/override.toml" --locked --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd
+      - name: Compare equivalent USB indexing builds on identical input
+        run: |
+          for folder in original greenlight; do
+            (
+              cd "$folder"
+              mkdir -p crates/greenlight-media/examples
+              cp ../audit/validation/mediabench.rs crates/greenlight-media/examples/
+              cargo build --release --locked -p greenlight-media --example mediabench
+            )
+          done
+          for n in {1..7}; do
+            order=(original greenlight)
+            if (( n % 2 == 0 )); then order=(greenlight original); fi
+            for folder in "${order[@]}"; do
+              echo "INDEX_RUN $folder $n"
+              "$folder/target/release/examples/mediabench" > "$RUNNER_TEMP/$folder.order"
+            done
+            cmp "$RUNNER_TEMP/original.order" "$RUNNER_TEMP/greenlight.order"
+          done
+      - name: Compare single and multi-listener delivery over Unix sockets
+        working-directory: mzd-kit
+        run: |
+          cp ../audit/validation/ipcbench.rs sdk/crates/mzd-protocol/examples/
+          cargo run --release --locked -p mzd-protocol --example ipcbench
