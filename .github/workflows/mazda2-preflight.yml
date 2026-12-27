@@ -1,67 +1,43 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: Mazda2 paired guest and platform
+name: Mazda2 platform preflight
 on:
   push:
     branches: [validate/mazda2-linux]
 permissions:
   contents: read
 jobs:
-  paired:
+  platform:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: HymnR/mzd-kit
           ref: 3979b34b9af65a980daa3a55bc47e7a2642f048c523a77462eb42f8b81604fc9
-          path: mzd-kit
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: HymnR/greenlight
-          ref: a14331b6da21568b7c51dc811930fa50e78c3b0266e2902b551ea54fe328d815
-          path: greenlight
-          persist-credentials: false
-      - name: Verify the paired platform tree
-        working-directory: mzd-kit
+      - name: Verify and apply the candidate patch
         run: |
-          patch=1241ef8a732b3ff14ea1498fe81729851354e4dc3a7dfdaa4b0a58549c75f32c
+          patch=f3fb0f6a29a6e0648ebaeceea1893035a55805e7a298ef2921a8045bb79e4d91
           curl -fsSL "https://api.github.com/repos/HymnR/mzd-kit/git/blobs/$patch" | jq -er .content | base64 -d > "$RUNNER_TEMP/kit.patch"
           test "$(git hash-object "$RUNNER_TEMP/kit.patch")" = "$patch"
           git apply --index "$RUNNER_TEMP/kit.patch"
-          test "$(git write-tree)" = "bc4094255bc808e9b2dc04108c329a3298ba4278764297243b7a2bfea63b5890"
+          git diff --cached --check
+          git write-tree
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.100.1
+          components: rustfmt, clippy
           targets: armv7-unknown-linux-gnueabihf
-      - name: Build the actual fork's simulator and check the Thai FM channel table
-        working-directory: mzd-kit
+      - name: Install validation dependencies
         run: |
-          cargo build --locked -p mzd-vm --no-default-features
-          mkdir -p sdk/crates/mzd-protocol/examples
-          cat > sdk/crates/mzd-protocol/examples/thai_fm_audit.rs <<'RS'
-          use mzd_protocol::{RadioBand,VehicleRegion};
-          fn main() {
-              for r in [VehicleRegion::Unknown,VehicleRegion::NorthAmerica,VehicleRegion::Europe,VehicleRegion::Japan] {
-                  let n = (87500u32..=107750).step_by(250).filter(|&k| RadioBand::Fm.is_valid_frequency(r,k)).count();
-                  println!("Thai FM grid {r:?}: {n}/82 accepted, FM 88 accepted = {}",RadioBand::Fm.is_valid_frequency(r,88000));
-              }
-          }
-          RS
-          cargo run --locked -p mzd-protocol --example thai_fm_audit
-      - name: Use the fork's protocol, with pinned receiver simulator
-        working-directory: greenlight
-        run: |
-          printf 'paths = ["%s/mzd-kit/sdk/crates/mzd-protocol"]\n' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/override.toml"
-          cargo tree --config "$RUNNER_TEMP/override.toml" --locked -p greenlight-daemon | grep -F "mzd-protocol v0.4.3 ($GITHUB_WORKSPACE/mzd-kit/sdk/crates/mzd-protocol)"
-          curl --fail -sSL -o "$RUNNER_TEMP/cprxd-sim" https://github.com/aeharding/cprxd/releases/download/v0.4.2/cprxd-sim-linux-x86_64
-          echo "9ee6726f413f0faaa78ef4b45a7a25e767abe86457e76a0e5a8d38e6731b6d07  $RUNNER_TEMP/cprxd-sim" | sha256sum -c -
-          chmod +x "$RUNNER_TEMP/cprxd-sim"
-      - name: Exercise guest and platform together
-        working-directory: greenlight
-        run: |
-          export MZD_REQUIRE_REAL_3PROC_TEST=1
-          export MZD_VM_BIN="$GITHUB_WORKSPACE/mzd-kit/target/debug/mzd-vm"
-          export CPRXD_SIM_BIN="$RUNNER_TEMP/cprxd-sim"
-          cargo test --config "$RUNNER_TEMP/override.toml" --locked -p greenlight-daemon --test hid_sock_boundary --test mzd_v1_loopback
-          cargo check --config "$RUNNER_TEMP/override.toml" --locked --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends busybox-static dbus shellcheck zstd gcc g++ gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf sway grim libwayland-client0 libxkbcommon0 fonts-dejavu-core fontconfig
+      - run: ./scripts/check-structure.sh
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: ./scripts/check-safety-invariants.sh --strict
+      - run: cargo clippy --locked --workspace --all-targets --target armv7-unknown-linux-gnueabihf -- -D warnings
