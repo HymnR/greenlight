@@ -83,3 +83,58 @@ jobs:
         run: |
           cp ../audit/validation/ipcbench.rs sdk/crates/mzd-protocol/examples/
           cargo run --release --locked -p mzd-protocol --example ipcbench
+
+  macos:
+    name: macOS Cocoa / CGL & mzd-vm CI
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: HymnR/mzd-kit
+          ref: 3ea6139fe107b285497bbffc9730b35c2aa9529fbeeedb370988c441d51e66af
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain (clippy)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Clippy & Feature-Gate Check (mzd-display, mzd-vm, hello-cmu, hello-gles2, mzd-conformance)
+        run: |
+          cargo clippy --locked -p mzd-display -p mzd-vm -p hello-cmu -p hello-gles2 -p mzd-conformance --all-targets -- -D warnings
+          cargo check --locked -p mzd-display --no-default-features
+
+      - name: Run macOS Cocoa / CGL, Simulator & Conformance Tests
+        run: |
+          cargo test --locked -p mzd-display -p mzd-vm -p hello-cmu -p hello-gles2 -p mzd-conformance
+
+      - name: Run Static C slot-init & Stage 1 MZB1 v2 macOS Host/ASan Gate
+        run: ./scripts/test-slot-init-c.sh
+
+      - name: Smoke Test Scripted mzd-vm + hello-cmu Screenshot on macOS
+        run: |
+          cargo build --locked --bin mzd-vm --bin hello-cmu
+          TMP_MAC="$(mktemp -d /tmp/mzd-macos-smoke.XXXXXX)"
+          trap 'rm -rf "${TMP_MAC}"' EXIT
+          cat > "${TMP_MAC}/scenario.txt" <<'EOF'
+          wait-ready 10000
+          tuner fm 107900 KEXP
+          dial volume 4
+          night on 40
+          sleep 100
+          EOF
+          ./target/debug/mzd-vm run \
+            --run-dir "${TMP_MAC}/run" \
+            --data-dir "${TMP_MAC}/data" \
+            --guest-id hello-cmu \
+            --script "${TMP_MAC}/scenario.txt" \
+            --exit-after-script \
+            --screenshot-on-end "${TMP_MAC}/out.png" \
+            -- ./target/debug/hello-cmu
+          test -s "${TMP_MAC}/out.png"
