@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: HymnR/mzd-kit
-          ref: 3979b34b9af65a980daa3a55bc47e7a2642f048c523a77462eb42f8b81604fc9
+          ref: 3ea6139fe107b285497bbffc9730b35c2aa9529fbeeedb370988c441d51e66af
           path: mzd-kit
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -32,14 +32,6 @@ jobs:
           ref: 0cccafeabd4c102b779f5dd8a5700d9cd8462e1842922c5ed7558fcf2c152af4
           path: original
           persist-credentials: false
-      - name: Verify the exact platform tree
-        working-directory: mzd-kit
-        run: |
-          patch=f3fb0f6a29a6e0648ebaeceea1893035a55805e7a298ef2921a8045bb79e4d91
-          curl -fsSL "https://api.github.com/repos/HymnR/mzd-kit/git/blobs/$patch" | jq -er .content | base64 -d > "$RUNNER_TEMP/kit.patch"
-          test "$(git hash-object "$RUNNER_TEMP/kit.patch")" = "$patch"
-          git apply --index "$RUNNER_TEMP/kit.patch"
-          test "$(git write-tree)" = "12c06b9a33e95c2d3c211677c3ab87b953739bd5e9cda1c1b5dfdfaf058076bc"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.100.1
