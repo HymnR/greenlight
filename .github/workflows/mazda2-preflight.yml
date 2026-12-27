@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Mazda2 platform preflight
+on:
+  push:
+    branches: [validate/mazda2-linux]
+permissions:
+  contents: read
+jobs:
+  platform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: HymnR/mzd-kit
+          ref: 3979b34b9af65a980daa3a55bc47e7a2642f048c523a77462eb42f8b81604fc9
+          persist-credentials: false
+      - name: Verify and apply the candidate patch
+        run: |
+          patch=1241ef8a732b3ff14ea1498fe81729851354e4dc3a7dfdaa4b0a58549c75f32c
+          curl -fsSL "https://api.github.com/repos/HymnR/mzd-kit/git/blobs/$patch" | jq -er .content | base64 -d > "$RUNNER_TEMP/kit.patch"
+          test "$(git hash-object "$RUNNER_TEMP/kit.patch")" = "$patch"
+          git apply --index "$RUNNER_TEMP/kit.patch"
+          git diff --cached --check
+          git write-tree
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+          targets: armv7-unknown-linux-gnueabihf
+      - name: Install validation dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends busybox-static dbus shellcheck zstd gcc g++ gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf sway grim libwayland-client0 libxkbcommon0 fonts-dejavu-core fontconfig
+      - run: ./scripts/check-structure.sh
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: ./scripts/check-safety-invariants.sh --strict
+      - run: cargo clippy --locked --workspace --all-targets --target armv7-unknown-linux-gnueabihf -- -D warnings
