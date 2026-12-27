@@ -48,9 +48,19 @@ impl KodoEngine {
 
     /// Update the real USB drive state and scanned track list (#29).
     pub fn set_usb_tracks(&mut self, drive_state: UsbDriveState, tracks: &[UsbTrack]) {
-        self.usb_drive_state = drive_state;
         self.usb_tracks.clear();
         self.usb_tracks.extend_from_slice(tracks);
+        self.sync_usb_tracks(drive_state);
+    }
+
+    /// Take ownership of the scanner's prebuilt list without another full copy.
+    pub fn replace_usb_tracks(&mut self, drive_state: UsbDriveState, tracks: Vec<UsbTrack>) {
+        self.usb_tracks = tracks;
+        self.sync_usb_tracks(drive_state);
+    }
+
+    fn sync_usb_tracks(&mut self, drive_state: UsbDriveState) {
+        self.usb_drive_state = drive_state;
         if self.usb_tracks.is_empty() {
             self.usb_idx = 0;
             self.usb_playing = false;

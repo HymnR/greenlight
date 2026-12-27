@@ -190,26 +190,37 @@ impl MediaLibrary {
             self.flat.extend(tracks.iter().cloned());
         }
         self.flat.sort_by(|a, b| {
-            a.album
-                .to_ascii_lowercase()
-                .cmp(&b.album.to_ascii_lowercase())
+            cmp_ascii_folded(&a.album, &b.album)
                 .then_with(|| {
                     a.track_number
                         .unwrap_or(u16::MAX)
                         .cmp(&b.track_number.unwrap_or(u16::MAX))
                 })
-                .then_with(|| {
-                    a.title
-                        .to_ascii_lowercase()
-                        .cmp(&b.title.to_ascii_lowercase())
-                })
-                .then_with(|| {
-                    a.file_name
-                        .to_ascii_lowercase()
-                        .cmp(&b.file_name.to_ascii_lowercase())
-                })
+                .then_with(|| cmp_ascii_folded(&a.title, &b.title))
+                .then_with(|| cmp_ascii_folded(&a.file_name, &b.file_name))
                 .then_with(|| a.path.cmp(&b.path))
         });
+    }
+}
+
+/// Preserve the original ASCII-folded byte order without allocating sort keys.
+fn cmp_ascii_folded(a: &str, b: &str) -> std::cmp::Ordering {
+    let folded = |byte: u8| byte.to_ascii_lowercase();
+    a.bytes().map(folded).cmp(b.bytes().map(folded))
+}
+
+#[test]
+fn folded_order_matches_allocating_keys() {
+    let keys = [
+        "", "A", "a", "AA", "Ab", "aB", "_", "[", "Z", "É", "é", "東京A",
+    ];
+    for a in keys {
+        for b in keys {
+            assert_eq!(
+                cmp_ascii_folded(a, b),
+                a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+            );
+        }
     }
 }
 

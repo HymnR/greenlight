@@ -25,11 +25,13 @@ use greenlight_media::scanner::ScannerConfig;
 use greenlight_media::scanner::UsbMountWatcher;
 #[cfg(any(target_os = "linux", test))]
 use greenlight_media::scanner::scan_mount_root;
+#[cfg(any(target_os = "linux", test))]
+use greenlight_media::scanner::{MountDelta, MountEntry};
 use greenlight_media::sink::{AlsaConfig, AlsaPipeSink, AudioOutSink};
 use mzd_protocol::HalCommand;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -54,145 +56,24 @@ pub fn lookup_fm_station(khz: u32) -> &'static str {
     }
 }
 
-#[derive(Default)]
-struct CachedUsbLibrary {
-    generation: u64,
-    mounted_count: usize,
-    library: MediaLibrary,
-    #[cfg(target_os = "linux")]
-    display_pairs: Vec<(String, String)>,
+/// One complete generation for the player and UI. Only the scanner builds snapshots.
+pub(crate) struct UsbUpdate {
+    pub tracks: Vec<TrackMetadata>,
+    pub state: UsbDriveState,
+    pub ui_tracks: Vec<UsbTrack>,
 }
 
-static CACHED_USB_LIBRARY: OnceLock<Mutex<CachedUsbLibrary>> = OnceLock::new();
-#[cfg(target_os = "linux")]
-static USB_MOUNT_WATCHER: OnceLock<Mutex<UsbMountWatcher>> = OnceLock::new();
-
-fn usb_library_cache() -> &'static Mutex<CachedUsbLibrary> {
-    CACHED_USB_LIBRARY.get_or_init(|| Mutex::new(CachedUsbLibrary::default()))
-}
-
-#[cfg(target_os = "linux")]
-fn usb_mount_watcher() -> &'static Mutex<UsbMountWatcher> {
-    USB_MOUNT_WATCHER
-        .get_or_init(|| Mutex::new(UsbMountWatcher::new(ScannerConfig::mazda_default())))
-}
-
-#[cfg(target_os = "linux")]
-fn format_track_display_label(track: &TrackMetadata) -> String {
-    let title = track.title.trim();
-    let artist = track.artist.trim();
-    if !title.is_empty() && !artist.is_empty() && artist != "Unknown Artist" {
-        format!("{artist} — {title}")
-    } else if !title.is_empty() {
-        title.to_string()
-    } else {
-        track.file_name.clone()
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn rebuild_display_pairs(lib: &MediaLibrary) -> Vec<(String, String)> {
-    lib.tracks()
-        .iter()
-        .map(|t| {
-            (
-                format_track_display_label(t),
-                t.path.to_string_lossy().into_owned(),
-            )
-        })
-        .collect()
-}
-
-/// Scan mounted removable USB drives off the 60 Hz compositor thread using `greenlight-media`'s
-/// fail-closed `/proc/mounts` watcher (`UsbMountWatcher`) and bounded `O_NOFOLLOW` scanner.
-///
-/// Strictly rejects internal CMU flash (`/dev/mmcblk*`, `/dev/mtd*`, `/dev/ubi*`). Updates the
-/// shared in-memory `MediaLibrary` cache so compositor play/select calls perform ZERO disk I/O.
-#[cfg(target_os = "linux")]
-pub fn refresh_usb_music_cache() -> Vec<(String, String)> {
-    let cfg = ScannerConfig::mazda_default();
-    let delta = match usb_mount_watcher().lock() {
-        Ok(mut watcher) => match watcher.poll_system_mounts() {
-            Ok(d) => d,
-            Err(_) => return cached_display_pairs(),
-        },
-        Err(_) => return cached_display_pairs(),
-    };
-
-    let Ok(mut cache) = usb_library_cache().lock() else {
-        return Vec::new();
-    };
-
-    let mut changed = false;
-    for removed in &delta.unmounted {
-        cache.mounted_count = cache.mounted_count.saturating_sub(1);
-        changed = true;
-        let _ = cache.library.remove_mount(&removed.mount_point);
-    }
-    for added in &delta.mounted {
-        cache.mounted_count = cache.mounted_count.saturating_add(1);
-        changed = true;
-        match scan_mount_root(&added.mount_point, &cfg) {
-            Ok(report) => {
-                cache
-                    .library
-                    .upsert_mount(added.mount_point.clone(), report.tracks);
-            }
-            Err(err) => {
-                gl_warn!(
-                    "GREENLIGHT_MEDIA_SCAN_ERR: {}: {err}",
-                    added.mount_point.display()
-                );
-            }
-        }
-    }
-
-    if changed {
-        cache.generation = cache.generation.saturating_add(1);
-        cache.display_pairs = rebuild_display_pairs(&cache.library);
-    }
-    cache.display_pairs.clone()
-}
-
-#[cfg(target_os = "linux")]
-fn cached_display_pairs() -> Vec<(String, String)> {
-    usb_library_cache()
-        .try_lock()
-        .ok()
-        .map(|g| g.display_pairs.clone())
-        .unwrap_or_default()
-}
-
-/// Return `(generation, tracks)` ONLY when the cached USB library generation advanced past
-/// `seen_gen` (O(1) non-blocking `try_lock` safe for the 60 Hz compositor loop).
-pub fn cached_usb_library_if_newer(seen_gen: u64) -> Option<(u64, Vec<TrackMetadata>)> {
-    usb_library_cache().try_lock().ok().and_then(|g| {
-        if g.generation > seen_gen {
-            Some((g.generation, g.library.tracks().to_vec()))
-        } else {
-            None
-        }
-    })
-}
-
-/// Non-blocking Kodo UI snapshot of removable USB drive state & real `TrackMetadata` tracks (#29).
-/// Returns `Some(...)` ONLY when `generation` changed since `*last_gen` so Kodo never clobbers
-/// playback position on 1 Hz ticks and performs zero disk I/O on the 60 Hz compositor loop.
-pub fn cached_usb_kodo_snapshot(last_gen: &mut u64) -> Option<(UsbDriveState, Vec<UsbTrack>)> {
-    let g = usb_library_cache().try_lock().ok()?;
-    if g.generation == *last_gen {
-        return None;
-    }
-    *last_gen = g.generation;
-    let raw_tracks = g.library.tracks();
+#[cfg(any(target_os = "linux", test))]
+fn usb_update(library: &MediaLibrary, mounted_count: usize) -> UsbUpdate {
+    let raw_tracks = library.tracks();
     let state = if !raw_tracks.is_empty() {
         UsbDriveState::Ready
-    } else if g.mounted_count > 0 {
+    } else if mounted_count > 0 {
         UsbDriveState::MountedEmpty
     } else {
         UsbDriveState::Unplugged
     };
-    let tracks = raw_tracks
+    let ui_tracks = raw_tracks
         .iter()
         .map(|t| {
             let title = if t.title.trim().is_empty() {
@@ -219,7 +100,115 @@ pub fn cached_usb_kodo_snapshot(last_gen: &mut u64) -> Option<(UsbDriveState, Ve
             UsbTrack::new(title, artist, album, fmt, dur_s, 0.0, 0.55, 1.0)
         })
         .collect();
-    Some((state, tracks))
+    UsbUpdate {
+        tracks: raw_tracks.to_vec(),
+        state,
+        ui_tracks,
+    }
+}
+
+/// Single producer, single consumer. No filesystem or string work under this lock.
+#[derive(Default)]
+pub(crate) struct UsbUpdates(Mutex<Option<UsbUpdate>>);
+
+impl UsbUpdates {
+    #[cfg(any(target_os = "linux", test))]
+    fn publish(&self, update: UsbUpdate) {
+        let old = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(update);
+        drop(old);
+    }
+
+    pub(crate) fn take(&self) -> Option<UsbUpdate> {
+        self.0.try_lock().ok()?.take()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn scan_usb_forever(updates: Arc<UsbUpdates>) {
+    let cfg = ScannerConfig::mazda_default();
+    let mut watcher = UsbMountWatcher::new(cfg.clone());
+    let mut library = MediaLibrary::new();
+    let mut retry = Vec::new();
+    loop {
+        if let Err(err) = refresh_usb(&mut watcher, &mut library, &cfg, &updates, &mut retry) {
+            gl_warn!("GREENLIGHT_MEDIA_REFRESH_ERR: {err}");
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_usb(
+    watcher: &mut UsbMountWatcher,
+    library: &mut MediaLibrary,
+    cfg: &ScannerConfig,
+    updates: &UsbUpdates,
+    retry: &mut Vec<MountEntry>,
+) -> std::io::Result<()> {
+    // Stage the mount set. Never acknowledge a change until the corresponding
+    // generation is ready. A replug during indexing retries on the next poll.
+    let mut next = watcher.clone();
+    let delta = next.poll_system_mounts()?;
+    let changed = !delta.mounted.is_empty() || !delta.unmounted.is_empty();
+    if !changed && retry.is_empty() {
+        return Ok(());
+    }
+    let (additions, failed) = scan_changes(&delta, retry, |entry| {
+        scan_mount_root(&entry.mount_point, cfg).map(|report| report.tracks)
+    });
+    if (!additions.is_empty() || !failed.is_empty())
+        && next.poll_system_mounts()?.active != delta.active
+    {
+        return Ok(());
+    }
+    *retry = failed;
+    if !changed && additions.is_empty() {
+        return Ok(());
+    }
+    for removed in delta.unmounted {
+        library.remove_mount(&removed.mount_point);
+    }
+    for (entry, tracks) in additions {
+        library.upsert_mount(entry.mount_point, tracks);
+    }
+    updates.publish(usb_update(library, delta.active.len()));
+    *watcher = next;
+    Ok(())
+}
+
+/// Retry transient read errors without re-indexing healthy drives. An identical
+/// failed mount stays pending until success or removal. Log only the first failure.
+#[cfg(any(target_os = "linux", test))]
+fn scan_changes(
+    delta: &MountDelta,
+    retry: &[MountEntry],
+    mut scan: impl FnMut(&MountEntry) -> std::io::Result<Vec<TrackMetadata>>,
+) -> (Vec<(MountEntry, Vec<TrackMetadata>)>, Vec<MountEntry>) {
+    let mut additions = Vec::new();
+    let mut failed = Vec::new();
+    for entry in &delta.active {
+        let first = delta.mounted.contains(entry);
+        if !first && !retry.contains(entry) {
+            continue;
+        }
+        match scan(entry) {
+            Ok(tracks) => additions.push((entry.clone(), tracks)),
+            Err(err) => {
+                if first {
+                    gl_warn!(
+                        "GREENLIGHT_MEDIA_SCAN_ERR: {}: {err}",
+                        entry.mount_point.display()
+                    );
+                }
+                failed.push(entry.clone());
+            }
+        }
+    }
+    (additions, failed)
 }
 
 #[derive(Debug)]
@@ -682,6 +671,71 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     static MEDIA_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn transient_scan_error_retries_only_the_still_mounted_drive() {
+        let entry = |name: &str| MountEntry {
+            device: format!("/dev/{name}"),
+            mount_point: PathBuf::from(format!("/media/{name}")),
+            fs_type: "vfat".to_string(),
+            read_only: true,
+        };
+        let a = entry("sda1");
+        let b = entry("sdb1");
+        let mut delta = MountDelta {
+            mounted: vec![a.clone(), b.clone()],
+            unmounted: Vec::new(),
+            active: vec![a.clone(), b.clone()],
+        };
+        let (ready, failed) = scan_changes(&delta, &[], |drive| {
+            if drive == &a {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(Vec::new())
+            }
+        });
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, b);
+        assert_eq!(failed, vec![a.clone()]);
+        delta.mounted.clear();
+        let (ready, remaining) = scan_changes(&delta, &failed, |_| Ok(Vec::new()));
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, a);
+        assert!(remaining.is_empty());
+        delta.active = vec![b];
+        let (_, remaining) = scan_changes(&delta, &failed, |_| panic!("drive was removed"));
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn usb_poll_is_nonblocking_and_consumes_each_update_once() {
+        let updates = UsbUpdates::default();
+        let mut lib = MediaLibrary::new();
+        lib.set_tracks(vec![make_track(1, "River", 5000)]);
+        updates.publish(usb_update(&lib, 1));
+        let lock = updates.0.lock().unwrap();
+        assert!(updates.take().is_none());
+        drop(lock);
+        let update = updates.take().unwrap();
+        assert_eq!(update.state, UsbDriveState::Ready);
+        assert_eq!(update.tracks[0].title, "River");
+        assert_eq!(update.ui_tracks.len(), 1);
+        assert!(updates.take().is_none());
+    }
+
+    #[test]
+    fn unplug_supersedes_pending_usb_generation() {
+        let updates = UsbUpdates::default();
+        let mut lib = MediaLibrary::new();
+        assert_eq!(usb_update(&lib, 1).state, UsbDriveState::MountedEmpty);
+        lib.set_tracks(vec![make_track(1, "River", 5000)]);
+        updates.publish(usb_update(&lib, 1));
+        lib.clear();
+        updates.publish(usb_update(&lib, 0));
+        let update = updates.take().unwrap();
+        assert_eq!(update.state, UsbDriveState::Unplugged);
+        assert!(update.ui_tracks.is_empty() && update.tracks.is_empty());
+    }
 
     struct SineTrackFactory;
 

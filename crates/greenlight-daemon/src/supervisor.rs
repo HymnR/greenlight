@@ -3808,8 +3808,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_pushed_edge_luma: Option<u8> = None;
     let mut pushed_edge_luma_init = false;
     let mut last_presented_screen: Option<Screen> = None;
-    let mut last_usb_lib_gen: u64 = 0;
-    let mut last_usb_gen: u64 = 0;
+    let usb_updates = Arc::new(media::UsbUpdates::default());
     let mut last_usb_rms_bits: Option<u32> = None;
     let mut last_1hz_sec: u64 = 0;
     let mut demand_flip = DemandFlipState::new(engine.frame().night_scrim_alpha);
@@ -3927,15 +3926,17 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             // Background removable-USB audio scanner (strictly off the 60 Hz compositor thread,
             // fail-closed against internal CMU flash `/dev/mmcblk*` / `/dev/mtd*`).
             #[cfg(target_os = "linux")]
-            if let Err(e) = thread::Builder::new().name("gl-usb-scan".into()).spawn(|| {
-                unsafe {
-                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
-                }
-                loop {
-                    let _ = media::refresh_usb_music_cache();
-                    thread::sleep(Duration::from_secs(2));
-                }
-            }) {
+            let pending = Arc::clone(&usb_updates);
+            #[cfg(target_os = "linux")]
+            if let Err(e) = thread::Builder::new()
+                .name("gl-usb-scan".into())
+                .spawn(move || {
+                    unsafe {
+                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+                    }
+                    media::scan_usb_forever(pending);
+                })
+            {
                 gl_warn!("GREENLIGHT_USB_SCAN_THREAD_ERR: {e}");
             }
 
@@ -5104,9 +5105,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
         // 5f. Poll native USB audio & advance 60 Hz Guest subsystem timers.
         if let Some(ref mut ap) = audio_player {
-            if let Some((lib_gen, tracks)) = media::cached_usb_library_if_newer(last_usb_lib_gen) {
-                last_usb_lib_gen = lib_gen;
-                ap.load_tracks(tracks);
+            if let Some(update) = usb_updates.take() {
+                ap.load_tracks(update.tracks);
+                engine.replace_usb_tracks(update.state, update.ui_tracks);
             }
             let (_audio_playing, _audio_progress) = ap.poll();
             let usb_rms = ap.live_rms();
@@ -6322,9 +6323,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         &mut last_synced_maint_plan,
                     );
                 }
-            }
-            if let Some((usb_st, tracks)) = media::cached_usb_kodo_snapshot(&mut last_usb_gen) {
-                engine.set_usb_tracks(usb_st, &tracks);
             }
             if let Some(ref mut flusher) = async_storage {
                 // Lock-free O(1) fast check; handles both fresh dirty writes AND automatic retry
